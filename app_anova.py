@@ -1,13 +1,16 @@
+from io import BytesIO
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 from anova_engine import (
+    detect_numeric_response_columns,
     export_results_excel,
     get_sample_data,
     load_clean_excel,
     load_raw_excel,
     pivot_wide_to_long,
     run_anova_ral_rak,
+    run_batch_anova,
 )
 
 st.set_page_config(
@@ -103,25 +106,29 @@ st.markdown(
     """
     <div class="hero-banner">
         <h1>🌿 Analisis Sidik Ragam (ANOVA) — RAL & RAK</h1>
-        <p>Otomatisasi pembersihan Excel/CSV, tabel sidik ragam lengkap, KK (%), dan uji lanjut Tukey HSD dengan notasi huruf.</p>
+        <p>Otomatisasi pembersihan Excel/CSV, uji asumsi singkat, multi-variabel, uji lanjut (Tukey HSD, BNT/LSD, Duncan), dan ekspor laporan.</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-selected_sheet = None
 source_label = "Data Contoh Bawaan"
 
 with st.sidebar:
     st.header("⚙️ Pengaturan Analisis")
     design = st.radio("Rancangan Percobaan", ["RAL", "RAK"], horizontal=True)
     alpha = st.selectbox("Taraf Nyata (α)", [0.05, 0.01], index=0)
+    posthoc_method = st.selectbox(
+        "Metode Uji Lanjut",
+        ["Tukey HSD", "BNT / LSD", "Duncan"],
+        index=0,
+    )
     data_layout = st.radio(
         "Struktur Tabel Data",
         ["Kolom Rapi (Long)", "Tabel Matriks (Wide)"],
         help="Pilih 'Tabel Matriks (Wide)' jika perlakuan atau ulangan tersebar di banyak kolom.",
     )
-    show_raw_top = st.checkbox("Tampilkan Data Mentah di atas hasil", value=True)
+    show_raw_top = st.checkbox("Tampilkan Data Mentah di atas hasil", value=False)
 
     st.divider()
     uploaded = st.file_uploader("📂 Upload File (.xlsx atau .csv)", type=["xlsx", "csv"])
@@ -190,6 +197,7 @@ if data_layout == "Tabel Matriks (Wide)":
                 index=0 if rem_opts else None,
             )
     df_to_analyze = melted_df
+    batch_candidates = ["Nilai_Respon"]
 else:
     col_a, col_b, col_c = st.columns(3)
     with col_a:
@@ -228,6 +236,10 @@ else:
                 index=default_blk if cand_blocks else None,
             )
     df_to_analyze = df
+    excluded_from_batch = [treatment_col] + ([block_col] if block_col else [])
+    batch_candidates = detect_numeric_response_columns(df, exclude_cols=excluded_from_batch)
+    if response_col not in batch_candidates and response_col != treatment_col:
+        batch_candidates = [response_col] + batch_candidates
 
 try:
     res = run_anova_ral_rak(
@@ -237,7 +249,12 @@ try:
         response_col=response_col,
         block_col=block_col,
         alpha=alpha,
+        posthoc_method=posthoc_method,
     )
+
+    if res["warnings"]:
+        for w_msg in res["warnings"]:
+            st.warning(f"⚠️ {w_msg}")
 
     p_val = res["p_treat"]
     p_display = "< 0.0001" if p_val < 0.0001 else f"{p_val:.4f}"
@@ -295,55 +312,164 @@ try:
         )
 
     st.write("")
-    tab1, tab2, tab3 = st.tabs(["📊 ANOVA & Ringkasan", "📈 Rata-rata & Uji Lanjut", "📁 Data & Unduh"])
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "📊 ANOVA & Ringkasan",
+        "📈 Rata-rata & Uji Lanjut",
+        "📑 Multi-Variabel",
+        "📁 Data & Unduh",
+    ])
+
+    batch_df = None
 
     with tab1:
         st.subheader("Tabel Sidik Ragam (ANOVA)")
         st.dataframe(res["anova_df"], use_container_width=True, hide_index=True)
 
-        st.subheader("Interpretasi Hasil")
+        st.subheader("🧪 Uji Asumsi Singkat")
+        a_cols = st.columns(2)
+        assump = res["assumptions"]
+        with a_cols[0]:
+            icon_sw = "✅" if assump["shapiro_ok"] else "⚠️"
+            st.info(
+                f"{icon_sw} **Normalitas Residual (Shapiro-Wilk):** {assump['shapiro_status']} "
+                f"(p = {assump['shapiro_p']}, α = {alpha})"
+            )
+        with a_cols[1]:
+            icon_lev = "✅" if assump["levene_ok"] else "⚠️"
+            st.info(
+                f"{icon_lev} **Homogenitas Ragam (Levene):** {assump['levene_status']} "
+                f"(p = {assump['levene_p']}, α = {alpha})"
+            )
+
+        st.subheader("Interpretasi Singkat")
         st.markdown(f'<div class="interp-box">{res["kesimpulan"]}</div>', unsafe_allow_html=True)
 
+        st.subheader("📝 Teks Siap Salin untuk Laporan / Pembahasan")
+        st.caption(f"Disusun otomatis berdasarkan uji lanjut {res['posthoc_method']} — tinggal salin ke dokumen laporan.")
+        st.code(res["teks_laporan"], language=None)
+
     with tab2:
-        st.subheader("Rata-rata per Perlakuan & Notasi Tukey HSD")
+        st.subheader(f"Rata-rata per Perlakuan & Notasi ({res['posthoc_method']})")
         st.dataframe(res["summary_df"], use_container_width=True, hide_index=True)
 
-        fig, ax = plt.subplots(figsize=(8, 4.2))
-        s_df = res["summary_df"]
+        st.markdown("**🎨 Kustomisasi Cepat Grafik**")
+        g1, g2, g3 = st.columns(3)
+        with g1:
+            orient = st.radio("Orientasi Batang", ["Vertikal", "Horizontal"], horizontal=True)
+        with g2:
+            sort_mode = st.selectbox("Urutan Batang", ["Tertinggi → Terendah", "Urutan Data Asli"], index=0)
+        with g3:
+            custom_y_label = st.text_input("Label / Satuan Sumbu Respon", value=response_col)
+
+        s_df = res["summary_df"].copy()
+        if sort_mode == "Urutan Data Asli":
+            orig_order = list(dict.fromkeys(res["clean_df"][treatment_col].astype(str)))
+            order_rank = {name: idx for idx, name in enumerate(orig_order)}
+            s_df["_ord"] = s_df["Perlakuan"].map(lambda x: order_rank.get(str(x), 999))
+            s_df = s_df.sort_values("_ord").drop(columns=["_ord"]).reset_index(drop=True)
+
         labels = s_df["Perlakuan"].astype(str).tolist()
         means = s_df["Rata-rata"].astype(float).tolist()
         errs = s_df["SE (pooled)"].astype(float).tolist()
         notations = s_df["Notasi"].astype(str).tolist()
+        max_mean_val = max(means) if means else 0.0
+        colors = [
+            "#2d6a4f" if abs(m_val - max_mean_val) < 1e-9 else "#52b788"
+            for m_val in means
+        ]
 
-        colors = ["#2d6a4f" if i == 0 else "#52b788" for i in range(len(labels))]
-        bars = ax.bar(labels, means, yerr=errs, capsize=5, color=colors, edgecolor="#1b4332", linewidth=0.9)
-        ax.set_title(f"Rata-rata {response_col} per Perlakuan ({design})", fontsize=11.5, fontweight="bold", color="#1b4332")
-        ax.set_xlabel(treatment_col, fontsize=10)
-        ax.set_ylabel(response_col, fontsize=10)
+        fig, ax = plt.subplots(figsize=(8, 4.3))
         max_top = max([m + e for m, e in zip(means, errs)] or [1.0])
-        ax.set_ylim(0, max_top * 1.18 if max_top > 0 else 1.0)
-        ax.grid(axis="y", linestyle="--", alpha=0.35)
 
-        for bar, m_val, e_val, note in zip(bars, means, errs, notations):
-            ax.text(
-                bar.get_x() + bar.get_width() / 2,
-                m_val + e_val + (max_top * 0.025),
-                f"{m_val:.2f} {note}",
-                ha="center",
-                va="bottom",
-                fontsize=9.5,
-                fontweight="bold",
-                color="#102a43",
+        if orient == "Horizontal":
+            y_pos = list(range(len(labels)))
+            bars = ax.barh(
+                y_pos, means, xerr=errs, capsize=4,
+                color=colors, edgecolor="#1b4332", linewidth=0.9,
             )
+            ax.set_yticks(y_pos)
+            ax.set_yticklabels(labels)
+            ax.invert_yaxis()
+            ax.set_title(
+                f"Rata-rata {custom_y_label} per Perlakuan ({design} — {res['posthoc_method']})",
+                fontsize=11.5, fontweight="bold", color="#1b4332",
+            )
+            ax.set_xlabel(custom_y_label, fontsize=10)
+            ax.set_ylabel(treatment_col, fontsize=10)
+            ax.set_xlim(0, max_top * 1.22 if max_top > 0 else 1.0)
+            ax.grid(axis="x", linestyle="--", alpha=0.35)
+
+            for bar, m_val, e_val, note in zip(bars, means, errs, notations):
+                ax.text(
+                    m_val + e_val + (max_top * 0.02),
+                    bar.get_y() + bar.get_height() / 2,
+                    f"{m_val:.2f} {note}",
+                    ha="left", va="center",
+                    fontsize=9.5, fontweight="bold", color="#102a43",
+                )
+        else:
+            bars = ax.bar(
+                labels, means, yerr=errs, capsize=5,
+                color=colors, edgecolor="#1b4332", linewidth=0.9,
+            )
+            ax.set_title(
+                f"Rata-rata {custom_y_label} per Perlakuan ({design} — {res['posthoc_method']})",
+                fontsize=11.5, fontweight="bold", color="#1b4332",
+            )
+            ax.set_xlabel(treatment_col, fontsize=10)
+            ax.set_ylabel(custom_y_label, fontsize=10)
+            ax.set_ylim(0, max_top * 1.18 if max_top > 0 else 1.0)
+            ax.grid(axis="y", linestyle="--", alpha=0.35)
+
+            for bar, m_val, e_val, note in zip(bars, means, errs, notations):
+                ax.text(
+                    bar.get_x() + bar.get_width() / 2,
+                    m_val + e_val + (max_top * 0.025),
+                    f"{m_val:.2f} {note}",
+                    ha="center", va="bottom",
+                    fontsize=9.5, fontweight="bold", color="#102a43",
+                )
 
         plt.tight_layout()
         st.pyplot(fig)
+
+        img_buf = BytesIO()
+        fig.savefig(img_buf, format="png", dpi=300, bbox_inches="tight")
+        img_buf.seek(0)
         plt.close(fig)
 
-        st.subheader("Detail Pasangan Uji Lanjut Tukey HSD")
+        st.download_button(
+            label="🖼️ Unduh Grafik PNG (300 DPI)",
+            data=img_buf.getvalue(),
+            file_name=f"grafik_{design.lower()}_{res['posthoc_method'].lower().replace(' ', '_').replace('/', '_')}.png",
+            mime="image/png",
+        )
+
+        st.subheader(f"Detail Pasangan Uji Lanjut ({res['posthoc_method']})")
         st.dataframe(res["tukey_df"], use_container_width=True, hide_index=True)
 
     with tab3:
+        st.subheader("📑 Rekap Multi-Variabel Respon Sekaligus")
+        selected_batch = st.multiselect(
+            "Pilih Kolom Variabel Respon yang Ingin Direkap",
+            options=batch_candidates,
+            default=batch_candidates,
+        )
+        if selected_batch:
+            batch_df = run_batch_anova(
+                df=df_to_analyze,
+                design=design,
+                treatment_col=treatment_col,
+                response_cols=selected_batch,
+                block_col=block_col,
+                alpha=alpha,
+                posthoc_method=posthoc_method,
+            )
+            st.dataframe(batch_df, use_container_width=True, hide_index=True)
+        else:
+            st.info("Pilih minimal satu variabel respon untuk melihat rekap multi-variabel.")
+
+    with tab4:
         st.subheader("1. Data Mentah Excel / Sumber")
         st.caption(source_label)
         st.dataframe(raw_df, use_container_width=True, hide_index=True)
@@ -357,7 +483,7 @@ try:
 
         d1, d2 = st.columns(2)
         with d1:
-            xlsx_bytes = export_results_excel(res, raw_df=raw_df)
+            xlsx_bytes = export_results_excel(res, raw_df=raw_df, batch_df=batch_df)
             st.download_button(
                 label="⬇️ Unduh Laporan Lengkap (.xlsx)",
                 data=xlsx_bytes,

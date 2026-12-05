@@ -156,18 +156,27 @@ def get_sample_data(design: str = "RAK") -> pd.DataFrame:
     return pd.DataFrame(data)
 
 
-def _compact_letter_display(means_desc: list[tuple[str, float]], tukey_df: pd.DataFrame) -> dict[str, str]:
+def detect_numeric_response_columns(df: pd.DataFrame, exclude_cols: list[str] | None = None) -> list[str]:
+    """Mendeteksi kolom yang berisi data numerik (termasuk angka berkoma desimal)."""
+    excluded = set(exclude_cols or [])
+    num_cols: list[str] = []
+    for col in df.columns:
+        if col in excluded:
+            continue
+        cleaned = _clean_numeric_series(df[col])
+        non_empty = df[col].dropna()
+        if len(non_empty) > 0 and cleaned.notna().sum() >= max(2, int(0.6 * len(non_empty))):
+            num_cols.append(col)
+    return num_cols
+
+
+def _compact_letter_display(
+    means_desc: list[tuple[str, float]],
+    non_sig_pairs: set[tuple[str, str]],
+) -> dict[str, str]:
     """Menghasilkan notasi huruf sederhana (a, b, c...) dari pasangan yang tidak berbeda nyata."""
     if not means_desc:
         return {}
-
-    non_sig_pairs: set[tuple[str, str]] = set()
-    if tukey_df is not None and not tukey_df.empty and "reject" in tukey_df.columns:
-        for _, r in tukey_df.iterrows():
-            if not bool(r["reject"]):
-                g1, g2 = str(r["group1"]), str(r["group2"])
-                non_sig_pairs.add((g1, g2))
-                non_sig_pairs.add((g2, g1))
 
     def are_same(a: str, b: str) -> bool:
         return a == b or ((a, b) in non_sig_pairs)
@@ -193,6 +202,127 @@ def _compact_letter_display(means_desc: list[tuple[str, float]], tukey_df: pd.Da
     return {k: "".join(v) if v else "a" for k, v in item_letters.items()}
 
 
+def _run_posthoc(
+    y: np.ndarray,
+    groups: pd.Series,
+    ordered_stats: list[tuple[str, float, int, float]],
+    ms_error: float,
+    df_error: int,
+    alpha: float,
+    method: str,
+) -> tuple[pd.DataFrame, dict[str, str]]:
+    """Menjalankan uji lanjut Tukey HSD, BNT / LSD, atau Duncan."""
+    method_norm = method.strip().lower()
+
+    if "bnt" in method_norm or "lsd" in method_norm:
+        t_crit = float(stats.t.ppf(1.0 - alpha / 2.0, df_error))
+        mean_map = {name: m_val for name, m_val, _, _ in ordered_stats}
+        n_map = {name: n_val for name, _, n_val, _ in ordered_stats}
+        names = [x[0] for x in ordered_stats]
+
+        pair_rows = []
+        non_sig_pairs: set[tuple[str, str]] = set()
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                g1, g2 = names[i], names[j]
+                m1, m2 = mean_map[g1], mean_map[g2]
+                n1, n2 = n_map[g1], n_map[g2]
+                diff = abs(m1 - m2)
+                se_diff = float(np.sqrt(ms_error * (1.0 / n1 + 1.0 / n2)))
+                bnt_val = t_crit * se_diff
+                p_pair = float(2.0 * stats.t.sf(diff / se_diff, df_error)) if se_diff > 1e-15 else 0.0
+                reject = bool(p_pair < alpha)
+                if not reject:
+                    non_sig_pairs.add((g1, g2))
+                    non_sig_pairs.add((g2, g1))
+                pair_rows.append({
+                    "group1": g1,
+                    "group2": g2,
+                    "meandiff": round(m1 - m2, 4),
+                    "bnt_batas": round(bnt_val, 4),
+                    "p-adj": round(p_pair, 4),
+                    "reject": reject,
+                })
+
+        letters_map = _compact_letter_display([(x[0], x[1]) for x in ordered_stats], non_sig_pairs)
+        return pd.DataFrame(pair_rows), letters_map
+
+    if "duncan" in method_norm:
+        mean_map = {name: m_val for name, m_val, _, _ in ordered_stats}
+        n_map = {name: n_val for name, _, n_val, _ in ordered_stats}
+        names = [x[0] for x in ordered_stats]
+        k_items = len(names)
+
+        crit_by_span: dict[int, float] = {}
+        for r in range(2, k_items + 1):
+            alpha_r = 1.0 - ((1.0 - alpha) ** (r - 1))
+            if hasattr(stats, "studentized_range"):
+                q_r = float(stats.studentized_range.ppf(1.0 - alpha_r, r, df_error))
+            else:
+                q_r = float(stats.t.ppf(1.0 - alpha_r / 2.0, df_error) * np.sqrt(2.0))
+            crit_by_span[r] = q_r
+
+        rejected_matrix: dict[tuple[int, int], bool] = {}
+        span_limit_map: dict[tuple[int, int], tuple[int, float]] = {}
+
+        for span in range(k_items, 1, -1):
+            for i in range(0, k_items - span + 1):
+                j = i + span - 1
+                g1, g2 = names[i], names[j]
+                m1, m2 = mean_map[g1], mean_map[g2]
+                n1, n2 = n_map[g1], n_map[g2]
+                diff = abs(m1 - m2)
+                se_pair = float(np.sqrt(ms_error * 0.5 * (1.0 / n1 + 1.0 / n2)))
+                shortest_sig_range = crit_by_span[span] * se_pair
+                span_limit_map[(i, j)] = (span, shortest_sig_range)
+
+                has_wider_nonsig = any(
+                    (not rejected_matrix.get((a, b), True))
+                    for a in range(0, i + 1)
+                    for b in range(j, k_items)
+                    if (a, b) != (i, j) and (b - a + 1) > span
+                )
+                rejected_matrix[(i, j)] = False if has_wider_nonsig else bool(diff > shortest_sig_range)
+
+        pair_rows = []
+        non_sig_pairs: set[tuple[str, str]] = set()
+        for i in range(k_items):
+            for j in range(i + 1, k_items):
+                g1, g2 = names[i], names[j]
+                m1, m2 = mean_map[g1], mean_map[g2]
+                span, batas_val = span_limit_map[(i, j)]
+                reject = rejected_matrix[(i, j)]
+                if not reject:
+                    non_sig_pairs.add((g1, g2))
+                    non_sig_pairs.add((g2, g1))
+                pair_rows.append({
+                    "group1": g1,
+                    "group2": g2,
+                    "meandiff": round(m1 - m2, 4),
+                    "jarak_r": int(span),
+                    "batas_duncan": round(batas_val, 4),
+                    "reject": reject,
+                })
+
+        letters_map = _compact_letter_display([(x[0], x[1]) for x in ordered_stats], non_sig_pairs)
+        return pd.DataFrame(pair_rows), letters_map
+
+    tukey_res = pairwise_tukeyhsd(endog=y, groups=groups, alpha=alpha)
+    tukey_df = pd.DataFrame(
+        data=tukey_res._results_table.data[1:],
+        columns=tukey_res._results_table.data[0],
+    )
+    non_sig_pairs = set()
+    if not tukey_df.empty and "reject" in tukey_df.columns:
+        for _, r in tukey_df.iterrows():
+            if not bool(r["reject"]):
+                g1, g2 = str(r["group1"]), str(r["group2"])
+                non_sig_pairs.add((g1, g2))
+                non_sig_pairs.add((g2, g1))
+    letters_map = _compact_letter_display([(x[0], x[1]) for x in ordered_stats], non_sig_pairs)
+    return tukey_df, letters_map
+
+
 def _f_and_p(ms_effect: float, ms_error: float, df_effect: int, df_error: int) -> tuple[float, float]:
     if ms_error <= 1e-15:
         if ms_effect > 1e-15:
@@ -211,6 +341,147 @@ def _sig_label(p: float, alpha: float) -> str:
     return "ns"
 
 
+def _compute_assumptions(clean: pd.DataFrame, treatment_col: str, response_col: str, alpha: float) -> dict:
+    """Uji asumsi singkat: Shapiro-Wilk (normalitas) dan Levene (homogenitas ragam)."""
+    grouped = [g[response_col].to_numpy(dtype=float) for _, g in clean.groupby(treatment_col, sort=False)]
+    residuals = np.concatenate([arr - np.mean(arr) for arr in grouped if len(arr) > 0])
+
+    if 3 <= len(residuals) <= 5000 and np.std(residuals, ddof=1) > 1e-12:
+        sw_stat, sw_p = stats.shapiro(residuals)
+        sw_ok = bool(sw_p >= alpha)
+        sw_status = "Normal" if sw_ok else "Perlu cek (tidak normal)"
+        sw_p_str = _format_p_str(float(sw_p))
+    else:
+        sw_ok = True
+        sw_status = "Data/varians konstan"
+        sw_p_str = "—"
+
+    valid_groups = [arr for arr in grouped if len(arr) >= 2 and np.std(arr, ddof=1) > 1e-12]
+    if len(valid_groups) >= 2:
+        lev_stat, lev_p = stats.levene(*valid_groups, center="mean")
+        lev_ok = bool(lev_p >= alpha)
+        lev_status = "Homogen" if lev_ok else "Heterogen (perlu cek)"
+        lev_p_str = _format_p_str(float(lev_p))
+    else:
+        lev_ok = True
+        lev_status = "Cukup / konstan"
+        lev_p_str = "—"
+
+    return {
+        "shapiro_p": sw_p_str,
+        "shapiro_ok": sw_ok,
+        "shapiro_status": sw_status,
+        "levene_p": lev_p_str,
+        "levene_ok": lev_ok,
+        "levene_status": lev_status,
+    }
+
+
+def _collect_data_warnings(
+    df: pd.DataFrame,
+    clean: pd.DataFrame,
+    treatment_col: str,
+    response_col: str,
+    block_col: str | None = None,
+) -> list[str]:
+    """Mengumpulkan peringatan otomatis terkait kualitas atau struktur data."""
+    warnings_list: list[str] = []
+    dropped_rows = len(df) - len(clean)
+    if dropped_rows > 0:
+        warnings_list.append(
+            f"{dropped_rows} baris diabaikan karena nilai kosong atau bukan angka valid pada kolom analisis."
+        )
+
+    raw_col = df[response_col]
+    if not pd.api.types.is_numeric_dtype(raw_col):
+        has_comma = raw_col.astype(str).str.contains(",", na=False).any()
+        has_text = _clean_numeric_series(raw_col).isna().sum() > raw_col.isna().sum()
+        if has_comma or has_text:
+            warnings_list.append(
+                f"Kolom '{response_col}' dibersihkan otomatis (koma desimal/teks non-angka dikonversi ke numerik)."
+            )
+
+    counts = clean.groupby(treatment_col)[response_col].count()
+    if len(counts) > 0 and counts.nunique() > 1:
+        warnings_list.append(
+            f"Jumlah ulangan antarperlakuan tidak seimbang ({dict(counts.items())})."
+        )
+
+    if block_col:
+        blk_counts = clean.groupby(block_col)[response_col].count()
+        if len(blk_counts) > 0 and blk_counts.nunique() > 1:
+            warnings_list.append(
+                f"Jumlah data per kelompok '{block_col}' tidak seimbang ({dict(blk_counts.items())})."
+            )
+
+    return warnings_list
+
+
+def _build_report_text(
+    design: str,
+    treatment_col: str,
+    response_col: str,
+    block_col: str | None,
+    alpha: float,
+    f_treat: float,
+    f_crit_05: float,
+    f_crit_01: float,
+    p_treat: float,
+    kk_pct: float,
+    grand_mean: float,
+    is_sig: bool,
+    posthoc_method: str,
+    summary_df: pd.DataFrame,
+) -> str:
+    """Menyusun teks ringkasan siap salin untuk laporan praktikum / skripsi."""
+    p_text = _format_p_str(p_treat)
+    p_clause = f"p {p_text}" if p_text.startswith("<") else f"p = {p_text}"
+    design_full = "Rancangan Acak Lengkap (RAL)" if design == "RAL" else "Rancangan Acak Kelompok (RAK)"
+    block_note = f" dengan {block_col} sebagai kelompok" if design == "RAK" and block_col else ""
+
+    if kk_pct <= 10:
+        kk_qual = "sangat baik (ketelitian percobaan tinggi)"
+    elif kk_pct <= 20:
+        kk_qual = "baik / sedang"
+    else:
+        kk_qual = "cukup tinggi (perlu perhatian pada keragaman lingkungan/galat)"
+
+    ranking_items = [
+        f"{row['Perlakuan']} ({float(row['Rata-rata']):.2f} {row['Notasi']})"
+        for _, row in summary_df.iterrows()
+    ]
+    ranking_str = ", ".join(ranking_items)
+
+    if p_treat < 0.01:
+        sig_desc = "berpengaruh sangat nyata"
+    elif is_sig:
+        sig_desc = "berpengaruh nyata"
+    else:
+        sig_desc = "tidak berpengaruh nyata"
+
+    top_row = summary_df.iloc[0]
+    bot_row = summary_df.iloc[-1]
+
+    if is_sig:
+        lanjut_kalimat = (
+            f"Berdasarkan uji lanjut {posthoc_method} pada taraf α = {alpha}, urutan rata-rata perlakuan dari tertinggi ke terendah adalah {ranking_str} "
+            f"(notasi huruf yang sama menunjukkan tidak berbeda nyata). Nilai tertinggi dicapai oleh {top_row['Perlakuan']} sebesar {float(top_row['Rata-rata']):.2f}, "
+            f"sedangkan terendah pada {bot_row['Perlakuan']} sebesar {float(bot_row['Rata-rata']):.2f}."
+        )
+    else:
+        lanjut_kalimat = (
+            f"Karena pengaruh perlakuan tidak nyata pada taraf α = {alpha}, perbedaan antar-rata-rata perlakuan tidak diinterpretasikan lebih lanjut; "
+            f"rata-rata berkisar antara {float(bot_row['Rata-rata']):.2f} ({bot_row['Perlakuan']}) hingga {float(top_row['Rata-rata']):.2f} ({top_row['Perlakuan']})."
+        )
+
+    return (
+        f"Hasil sidik ragam {design_full}{block_note} menunjukkan bahwa perlakuan {treatment_col} {sig_desc} "
+        f"terhadap {response_col} (F hitung = {f_treat:.2f}; F tabel 0,05 = {f_crit_05:.2f}; F tabel 0,01 = {f_crit_01:.2f}; {p_clause}; α = {alpha}). "
+        f"Nilai Koefisien Keragaman (KK) sebesar {kk_pct:.2f}% dengan rataan umum {grand_mean:.2f}, yang tergolong {kk_qual}. "
+        f"{lanjut_kalimat}"
+    )
+
+
 def run_anova_ral_rak(
     df: pd.DataFrame,
     design: str,
@@ -218,6 +489,7 @@ def run_anova_ral_rak(
     response_col: str,
     block_col: str | None = None,
     alpha: float = 0.05,
+    posthoc_method: str = "Tukey HSD",
 ) -> dict:
     cols = [treatment_col, response_col] + ([block_col] if design == "RAK" and block_col else [])
     clean = df[cols].copy()
@@ -328,12 +600,6 @@ def run_anova_ral_rak(
 
     anova_df = pd.DataFrame(rows)
 
-    tukey_res = pairwise_tukeyhsd(endog=y, groups=clean[treatment_col], alpha=alpha)
-    tukey_df = pd.DataFrame(
-        data=tukey_res._results_table.data[1:],
-        columns=tukey_res._results_table.data[0],
-    )
-
     raw_means = []
     for name, g in treat_groups:
         raw_means.append((
@@ -344,7 +610,15 @@ def run_anova_ral_rak(
         ))
     raw_means.sort(key=lambda x: x[1], reverse=True)
 
-    letters_map = _compact_letter_display([(m[0], m[1]) for m in raw_means], tukey_df)
+    posthoc_df, letters_map = _run_posthoc(
+        y=y,
+        groups=clean[treatment_col],
+        ordered_stats=raw_means,
+        ms_error=ms_error,
+        df_error=df_error,
+        alpha=alpha,
+        method=posthoc_method,
+    )
     se_mean = float(np.sqrt(ms_error / (n_total / k_treat)))
 
     summary_rows = []
@@ -377,10 +651,31 @@ def run_anova_ral_rak(
             f"(F hitung = {f_treat:.2f}, {p_phrase}, α = {alpha}, KK = {kk_pct:.2f}%)."
         )
 
+    teks_laporan = _build_report_text(
+        design=design,
+        treatment_col=treatment_col,
+        response_col=response_col,
+        block_col=block_col,
+        alpha=alpha,
+        f_treat=f_treat,
+        f_crit_05=f_crit_05,
+        f_crit_01=f_crit_01,
+        p_treat=p_treat,
+        kk_pct=kk_pct,
+        grand_mean=grand_mean,
+        is_sig=is_sig,
+        posthoc_method=posthoc_method,
+        summary_df=summary_df,
+    )
+
+    assumptions = _compute_assumptions(clean, treatment_col, response_col, alpha)
+    warnings_list = _collect_data_warnings(df, clean, treatment_col, response_col, block_col)
+
     return {
         "anova_df": anova_df,
         "summary_df": summary_df,
-        "tukey_df": tukey_df,
+        "tukey_df": posthoc_df,
+        "posthoc_method": posthoc_method,
         "grand_mean": grand_mean,
         "p_treat": p_treat,
         "f_treat": f_treat,
@@ -389,17 +684,71 @@ def run_anova_ral_rak(
         "kk_pct": kk_pct,
         "is_sig": is_sig,
         "kesimpulan": kesimpulan,
+        "teks_laporan": teks_laporan,
+        "assumptions": assumptions,
+        "warnings": warnings_list,
         "clean_df": clean,
     }
 
 
-def export_results_excel(res: dict, raw_df: pd.DataFrame | None = None) -> bytes:
-    """Mengemas hasil ANOVA, rata-rata Tukey, detail pasangan Tukey, dan data ke file .xlsx."""
+def run_batch_anova(
+    df: pd.DataFrame,
+    design: str,
+    treatment_col: str,
+    response_cols: list[str],
+    block_col: str | None = None,
+    alpha: float = 0.05,
+    posthoc_method: str = "Tukey HSD",
+) -> pd.DataFrame:
+    """Menjalankan ANOVA untuk banyak variabel respon sekaligus dan merangkum hasilnya."""
+    rekap_rows = []
+    for r_col in response_cols:
+        try:
+            out = run_anova_ral_rak(
+                df=df,
+                design=design,
+                treatment_col=treatment_col,
+                response_col=r_col,
+                block_col=block_col,
+                alpha=alpha,
+                posthoc_method=posthoc_method,
+            )
+            top_row = out["summary_df"].iloc[0]
+            rekap_rows.append({
+                "Variabel Respon": r_col,
+                "F Hitung": round(out["f_treat"], 4),
+                "p-value": _format_p_str(out["p_treat"]),
+                "Ket": _sig_label(out["p_treat"], alpha),
+                "KK (%)": round(out["kk_pct"], 2),
+                "Rataan Umum": round(out["grand_mean"], 4),
+                "Terbaik": f"{top_row['Perlakuan']} ({float(top_row['Rata-rata']):.2f} {top_row['Notasi']})",
+            })
+        except Exception as exc:
+            rekap_rows.append({
+                "Variabel Respon": r_col,
+                "F Hitung": "—",
+                "p-value": "—",
+                "Ket": "Error",
+                "KK (%)": "—",
+                "Rataan Umum": "—",
+                "Terbaik": str(exc),
+            })
+    return pd.DataFrame(rekap_rows)
+
+
+def export_results_excel(
+    res: dict,
+    raw_df: pd.DataFrame | None = None,
+    batch_df: pd.DataFrame | None = None,
+) -> bytes:
+    """Mengemas hasil ANOVA, uji lanjut, rekap multi-variabel, dan data ke file .xlsx."""
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         res["anova_df"].to_excel(writer, sheet_name="Tabel_ANOVA", index=False)
-        res["summary_df"].to_excel(writer, sheet_name="Rata_Rata_Tukey", index=False)
-        res["tukey_df"].to_excel(writer, sheet_name="Detail_Tukey_HSD", index=False)
+        res["summary_df"].to_excel(writer, sheet_name="Rata_Rata_Uji_Lanjut", index=False)
+        res["tukey_df"].to_excel(writer, sheet_name="Detail_Uji_Lanjut", index=False)
+        if batch_df is not None and not batch_df.empty:
+            batch_df.to_excel(writer, sheet_name="Rekap_Multi_Variabel", index=False)
         res["clean_df"].to_excel(writer, sheet_name="Data_Bersih", index=False)
         if raw_df is not None:
             raw_df.to_excel(writer, sheet_name="Data_Mentah_Excel", index=False)
