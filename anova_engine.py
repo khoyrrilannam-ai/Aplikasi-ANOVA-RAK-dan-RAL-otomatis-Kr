@@ -34,8 +34,8 @@ def _clean_numeric_series(series: pd.Series) -> pd.Series:
     return pd.to_numeric(s, errors="coerce")
 
 
-def load_clean_excel(uploaded_file, sheet_name: str | None = None) -> pd.DataFrame:
-    """Membaca file Excel dengan deteksi baris header otomatis dan pembersihan baris ringkasan."""
+def load_raw_excel(uploaded_file, sheet_name: str | None = None) -> pd.DataFrame:
+    """Membaca data mentah Excel apa adanya (dengan deteksi baris header otomatis ringan)."""
     if hasattr(uploaded_file, "seek"):
         uploaded_file.seek(0)
     preview = pd.read_excel(uploaded_file, sheet_name=sheet_name, header=None, nrows=25)
@@ -56,8 +56,14 @@ def load_clean_excel(uploaded_file, sheet_name: str | None = None) -> pd.DataFra
 
     if hasattr(uploaded_file, "seek"):
         uploaded_file.seek(0)
-    df = pd.read_excel(uploaded_file, sheet_name=sheet_name, header=header_row)
-    df = df.dropna(how="all").reset_index(drop=True)
+    raw_df = pd.read_excel(uploaded_file, sheet_name=sheet_name, header=header_row)
+    raw_df = raw_df.dropna(how="all").reset_index(drop=True)
+    return raw_df
+
+
+def load_clean_excel(uploaded_file, sheet_name: str | None = None) -> pd.DataFrame:
+    """Membaca file Excel dengan deteksi baris header otomatis dan pembersihan baris ringkasan."""
+    df = load_raw_excel(uploaded_file, sheet_name=sheet_name)
 
     unnamed_empty = [
         c for c in df.columns if str(c).startswith("Unnamed:") and df[c].isna().all()
@@ -387,13 +393,15 @@ def run_anova_ral_rak(
     }
 
 
-def export_results_excel(res: dict) -> bytes:
-    """Mengemas hasil ANOVA, rata-rata Tukey, dan detail pasangan Tukey ke file .xlsx."""
+def export_results_excel(res: dict, raw_df: pd.DataFrame | None = None) -> bytes:
+    """Mengemas hasil ANOVA, rata-rata Tukey, detail pasangan Tukey, dan data ke file .xlsx."""
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         res["anova_df"].to_excel(writer, sheet_name="Tabel_ANOVA", index=False)
         res["summary_df"].to_excel(writer, sheet_name="Rata_Rata_Tukey", index=False)
         res["tukey_df"].to_excel(writer, sheet_name="Detail_Tukey_HSD", index=False)
         res["clean_df"].to_excel(writer, sheet_name="Data_Bersih", index=False)
+        if raw_df is not None:
+            raw_df.to_excel(writer, sheet_name="Data_Mentah_Excel", index=False)
     buf.seek(0)
     return buf.getvalue()

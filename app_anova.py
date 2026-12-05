@@ -5,6 +5,7 @@ from anova_engine import (
     export_results_excel,
     get_sample_data,
     load_clean_excel,
+    load_raw_excel,
     pivot_wide_to_long,
     run_anova_ral_rak,
 )
@@ -108,6 +109,9 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+selected_sheet = None
+source_label = "Data Contoh Bawaan"
+
 with st.sidebar:
     st.header("⚙️ Pengaturan Analisis")
     design = st.radio("Rancangan Percobaan", ["RAL", "RAK"], horizontal=True)
@@ -117,21 +121,32 @@ with st.sidebar:
         ["Kolom Rapi (Long)", "Tabel Matriks (Wide)"],
         help="Pilih 'Tabel Matriks (Wide)' jika perlakuan atau ulangan tersebar di banyak kolom.",
     )
+    show_raw_top = st.checkbox("Tampilkan Data Mentah di atas hasil", value=True)
 
     st.divider()
     uploaded = st.file_uploader("📂 Upload File (.xlsx atau .csv)", type=["xlsx", "csv"])
     if uploaded is not None:
         if uploaded.name.lower().endswith(".csv"):
-            df = pd.read_csv(uploaded)
+            uploaded.seek(0)
+            raw_df = pd.read_csv(uploaded)
+            df = raw_df.copy()
+            source_label = f"File CSV: {uploaded.name}"
         else:
             xl = pd.ExcelFile(uploaded)
             selected_sheet = st.selectbox("Pilih Sheet Excel", xl.sheet_names)
+            raw_df = load_raw_excel(uploaded, sheet_name=selected_sheet)
             df = load_clean_excel(uploaded, sheet_name=selected_sheet)
+            source_label = f"Excel: {uploaded.name} — Sheet: {selected_sheet}"
     else:
         st.info("Belum ada file diunggah — memakai data contoh.")
-        df = get_sample_data(design)
+        raw_df = get_sample_data(design)
+        df = raw_df.copy()
+
+with st.expander(f"📋 Data Mentah ({source_label}) — {raw_df.shape[0]} baris × {raw_df.shape[1]} kolom", expanded=show_raw_top):
+    st.dataframe(raw_df, use_container_width=True, hide_index=True)
 
 columns = list(df.columns)
+melted_df = None
 
 if data_layout == "Tabel Matriks (Wide)":
     st.subheader("🔄 Konversi Tabel Matriks ke Format Analisis")
@@ -329,12 +344,20 @@ try:
         st.dataframe(res["tukey_df"], use_container_width=True, hide_index=True)
 
     with tab3:
-        st.subheader("Data Bersih yang Dianalisis")
+        st.subheader("1. Data Mentah Excel / Sumber")
+        st.caption(source_label)
+        st.dataframe(raw_df, use_container_width=True, hide_index=True)
+
+        if melted_df is not None:
+            st.subheader("2. Hasil Konversi Format Panjang (Long)")
+            st.dataframe(melted_df, use_container_width=True, hide_index=True)
+
+        st.subheader("3. Data Bersih yang Dianalisis")
         st.dataframe(res["clean_df"], use_container_width=True, hide_index=True)
 
         d1, d2 = st.columns(2)
         with d1:
-            xlsx_bytes = export_results_excel(res)
+            xlsx_bytes = export_results_excel(res, raw_df=raw_df)
             st.download_button(
                 label="⬇️ Unduh Laporan Lengkap (.xlsx)",
                 data=xlsx_bytes,
